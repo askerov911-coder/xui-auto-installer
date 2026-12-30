@@ -231,7 +231,7 @@ proxy_panel_wizard() {
   read -r -p "WebBasePath панели (например, /secret-path/): " basepath || return 1
   [[ "$basepath" == /* ]] || basepath="/$basepath"
   [[ "$basepath" == */ ]] || basepath="$basepath/"
-  [[ "$basepath" != *".."* && "$basepath" != *" "* && "$basepath" != *"*"* && "$basepath" != *";"* && "$basepath" != *"{"* && "$basepath" != *"}"* ]] || {
+  [[ "$basepath" =~ ^/[A-Za-z0-9/_-]+/$ && "$basepath" != *"//"* && "$basepath" != *".."* ]] || {
     err "Недопустимые символы в WebBasePath."; return 1;
   }
   cert_file="/etc/letsencrypt/live/$domain/fullchain.pem"
@@ -276,7 +276,6 @@ server {
 server {
     listen 443 ssl;
     listen [::]:443 ssl;
-    http2 on;
     server_name $domain;
 
     ssl_certificate $cert_file;
@@ -324,7 +323,8 @@ EOF
   ok "Reverse proxy настроен: https://$domain$basepath"
   info "Резервная копия конфигурации: $backup_dir"
 }
-\nmanage_3xui() {
+
+manage_3xui() {
   local choice
   while true; do
     header
@@ -364,7 +364,8 @@ main() {
       3) backup_menu ;;
       4) header; warn "Модуль Telegram Web Proxy пока в разработке."; pause ;;
       5) header; warn "Модуль каскада пока в разработке."; pause ;;
-      6) header; server_details; pause ;;\n      7) header; proxy_panel_wizard; pause ;;
+      6) header; server_details; pause ;;
+      7) header; proxy_panel_wizard; pause ;;
       0) info "Выход."; exit 0 ;;
       *) warn "Неверный пункт."; sleep 1 ;;
     esac
