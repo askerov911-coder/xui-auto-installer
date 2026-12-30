@@ -407,8 +407,7 @@ proxy_panel_wizard() {
   [[ "$domain" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || { err "Некорректный домен."; return 1; }
   if detect_3xui_settings; then
     port=$DETECTED_WEB_PORT
-    printf "Найден текущий порт панели: %s
-" "$port"
+    printf "Найден текущий порт панели: %s\\n" "$port"
   else
     err "Не удалось прочитать webPort из базы 3X-UI. Базу не буду менять вслепую."
     return 1
@@ -434,18 +433,11 @@ proxy_panel_wizard() {
     err "На 127.0.0.1:$port нет доступного TCP-сервиса. Проверь порт панели."; return 1
   fi
 
-  printf '
-Будет настроено по схеме 3X-UI AUTO NGINX:
-'
-  printf '  Домен: https://%s%s
-  Backend: http://127.0.0.1:%s
-' "$domain" "$basepath" "$port"
-  printf '  WebBasePath будет заменён на случайный: %s
-' "$basepath"
-  printf '  webListen будет изменён на 127.0.0.1
-'
-  printf '  webDomain/webCertFile/webKeyFile будут очищены: TLS завершает Nginx
-'
+  printf '\\nБудет настроено по схеме 3X-UI AUTO NGINX:\\n'
+  printf '  Домен: https://%s%s\\n  Backend: http://127.0.0.1:%s\\n' "$domain" "$basepath" "$port"
+  printf '  WebBasePath будет заменён на случайный: %s\\n' "$basepath"
+  printf '  webListen будет изменён на 127.0.0.1\\n'
+  printf '  webDomain/webCertFile/webKeyFile будут очищены: TLS завершает Nginx\\n'
   warn "Перезапуск x-ui вызовет кратковременный обрыв активных подключений. Настройки inbound, клиентов и Reality скрипт не меняет."
   confirm "Создать резервную копию, изменить настройки 3X-UI и применить reverse proxy?" || { info "Отменено."; return 0; }
 
@@ -541,6 +533,16 @@ EOF
     cp -a "$backup_dir/$(basename "$config_file")" "$config_file"
     nginx -t >/dev/null 2>&1 && systemctl reload nginx || true
     err "Перезагрузка Nginx не удалась. Выполняю откат настроек панели."
+    (( db_changed )) && restore_3xui_database || true
+    return 1
+  fi
+  local response_code
+  response_code=$(curl -q -sS --resolve "$domain:443:127.0.0.1" --connect-timeout 3 --max-time 10 \
+    -o /dev/null -w '%{http_code}' "https://$domain$basepath" 2>/dev/null || true)
+  if [[ "$response_code" != "200" ]]; then
+    cp -a "$backup_dir/$(basename "$config_file")" "$config_file"
+    nginx -t >/dev/null 2>&1 && systemctl reload nginx || true
+    err "Проверка HTTPS панели не прошла (HTTP $response_code). Восстанавливаю базу 3X-UI."
     (( db_changed )) && restore_3xui_database || true
     return 1
   fi
