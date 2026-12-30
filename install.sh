@@ -44,7 +44,7 @@ header() {
 main_menu() {
   header
   printf '  [1] Установка / обновление 3X-UI\n'
-  printf '  [2] Домен и SSL (Nginx + Let\'s Encrypt)\n'
+  printf '  [2] Домен и SSL (Nginx + Certbot)\n'
   printf '  [3] Резервные копии\n'
   printf '  [4] Telegram Web Proxy             [скоро]\n'
   printf '  [5] Каскад между VPS               [скоро]\n'
