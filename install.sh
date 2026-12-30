@@ -3,10 +3,80 @@
 # Copyright (c) 2026 askerov911-coder
 set -u
 
-readonly VERSION="0.4.0"
+readonly VERSION="0.5.0"
 readonly UPSTREAM_URL="https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh"
 readonly UPSTREAM_PROJECT="https://github.com/MHSanaei/3x-ui"
 readonly BACKUP_DIR="/var/backups/xui-auto-installer"
+
+DETECTED_WEB_PORT=""
+DETECTED_WEB_BASEPATH=""
+
+detect_3xui_settings() {
+  local db="/etc/x-ui/x-ui.db" detected
+  DETECTED_WEB_PORT=""
+  DETECTED_WEB_BASEPATH=""
+  [[ -s "$db" ]] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  detected=$(python3 - "$db" <<'PY'
+import sqlite3, sys
+db = sys.argv[1]
+try:
+    con = sqlite3.connect("file:" + db + "?mode=ro", uri=True, timeout=3)
+    tables = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "settings" not in tables:
+        raise RuntimeError("settings table missing")
+    cols = {r[1] for r in con.execute("PRAGMA table_info(settings)")}
+    key_col = next((c for c in ("key", "name") if c in cols), None)
+    val_col = next((c for c in ("value", "val") if c in cols), None)
+    if not key_col or not val_col:
+        raise RuntimeError("unknown settings schema")
+    rows = dict(con.execute(
+        f'SELECT "{key_col}", "{val_col}" FROM settings '
+        f'WHERE "{key_col}" IN (?, ?)',
+        ("webPort", "webBasePath")
+    ))
+    port = str(rows.get("webPort", "")).strip()
+    path = str(rows.get("webBasePath", "")).strip()
+    con.close()
+    if not port.isdigit() or not (1 <= int(port) <= 65535):
+        raise RuntimeError("invalid webPort")
+    if not path:
+        raise RuntimeError("empty webBasePath")
+    print(port + "|" + path)
+except Exception:
+    sys.exit(1)
+PY
+) || return 1
+  IFS='|' read -r DETECTED_WEB_PORT DETECTED_WEB_BASEPATH <<< "$detected"
+  [[ "$DETECTED_WEB_PORT" =~ ^[0-9]{1,5}$ ]] || return 1
+  [[ "$DETECTED_WEB_BASEPATH" == /* ]] || return 1
+  [[ "$DETECTED_WEB_BASEPATH" != *"//"* && "$DETECTED_WEB_BASEPATH" != *".."* ]] || return 1
+  [[ "$DETECTED_WEB_BASEPATH" == */ ]] || DETECTED_WEB_BASEPATH="$DETECTED_WEB_BASEPATH/"
+  [[ "$DETECTED_WEB_BASEPATH" =~ ^/[A-Za-z0-9/_-]+/$ ]] || return 1
+  return 0
+}
+
+post_install_setup() {
+  if detect_3xui_settings; then
+    ok "Настройки панели определены автоматически."
+    printf '  Порт панели: %s\n  WebBasePath: %s\n' "$DETECTED_WEB_PORT" "$DETECTED_WEB_BASEPATH"
+  else
+    warn "Не удалось безопасно прочитать webPort/WebBasePath из базы 3X-UI."
+    warn "Установку это не отменяет. Настройки можно будет указать вручную позже."
+  fi
+  if confirm "Настроить домен, SSL и подключение панели прямо сейчас?"; then
+    domain_ssl_wizard || { warn "Настройка домена/SSL не завершена."; return 1; }
+    if [[ -n "$DETECTED_WEB_PORT" && -n "$DETECTED_WEB_BASEPATH" ]]; then
+      proxy_panel_wizard
+    else
+      warn "Автоопределение настроек панели не удалось; reverse proxy сейчас не настраивал."
+    fi
+  else
+    info "Можно продолжить настройку позже через пункты меню 2 и 7."
+  fi
+}
 
 C_RESET='\033[0m'; C_RED='\033[31m'; C_GREEN='\033[32m'
 C_YELLOW='\033[33m'; C_BLUE='\033[36m'
@@ -73,7 +143,12 @@ run_upstream_installer() {
   if ! confirm "Продолжить?"; then rm -f -- "$tmp"; info "Отменено."; return 0; fi
   bash "$tmp"; status=$?
   rm -f -- "$tmp"
-  if (( status == 0 )); then ok "Установщик завершил работу."; else err "Установщик завершился с кодом $status."; fi
+  if (( status == 0 )); then
+    ok "Установщик завершил работу."
+    post_install_setup || warn "Автоматическая настройка домена пропущена или завершилась с ошибкой."
+  else
+    err "Установщик завершился с кодом $status."
+  fi
   return "$status"
 }
 backup_menu() {
@@ -218,7 +293,8 @@ EOF
   info "Проксирование панели 3X-UI будет отдельным шагом после проверки порта и WebBasePath."
   info "Резервная копия: $backup_dir"
 }
-\n
+
+
 proxy_panel_wizard() {
   local domain port basepath cert_key cert_file config_file backup_dir stamp tmpconf
   command -v nginx >/dev/null 2>&1 || { err "Nginx не установлен. Сначала выполни пункт 2."; return 1; }
@@ -226,9 +302,17 @@ proxy_panel_wizard() {
   read -r -p "Домен с установленным SSL (например, panel.example.com): " domain || return 1
   domain=${domain,,}
   [[ "$domain" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || { err "Некорректный домен."; return 1; }
-  read -r -p "Локальный порт панели 3X-UI (например, 2053): " port || return 1
+  if detect_3xui_settings; then
+    printf "Автоопределены настройки 3X-UI: порт %s, WebBasePath %s\\n" "$DETECTED_WEB_PORT" "$DETECTED_WEB_BASEPATH"
+  else
+    warn "Не удалось определить настройки из базы; введи их вручную."
+  fi
+  read -r -p "Локальный порт панели [${DETECTED_WEB_PORT:-2053}]: " port || return 1
+  port=${port:-${DETECTED_WEB_PORT:-2053}}
   [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( port >= 1 && port <= 65535 )) || { err "Некорректный порт."; return 1; }
-  read -r -p "WebBasePath панели (например, /secret-path/): " basepath || return 1
+  read -r -p "WebBasePath [${DETECTED_WEB_BASEPATH:-/secret-path/}]: " basepath || return 1
+  basepath=${basepath:-${DETECTED_WEB_BASEPATH:-}}
+  [[ -n "$basepath" ]] || { err "WebBasePath не указан."; return 1; }
   [[ "$basepath" == /* ]] || basepath="/$basepath"
   [[ "$basepath" == */ ]] || basepath="$basepath/"
   [[ "$basepath" =~ ^/[A-Za-z0-9/_-]+/$ && "$basepath" != *"//"* && "$basepath" != *".."* ]] || {
