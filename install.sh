@@ -3,7 +3,7 @@
 # Copyright (c) 2026 askerov911-coder
 set -u
 
-readonly VERSION="0.2.0"
+readonly VERSION="0.3.0"
 readonly UPSTREAM_URL="https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh"
 readonly UPSTREAM_PROJECT="https://github.com/MHSanaei/3x-ui"
 readonly BACKUP_DIR="/var/backups/xui-auto-installer"
@@ -44,7 +44,7 @@ header() {
 main_menu() {
   header
   printf '  [1] Установка / обновление 3X-UI\n'
-  printf '  [2] Смена доменов                  [скоро]\n'
+  printf '  [2] Домен и SSL (Nginx + Let\'s Encrypt)\n'
   printf '  [3] Резервные копии\n'
   printf '  [4] Telegram Web Proxy             [скоро]\n'
   printf '  [5] Каскад между VPS               [скоро]\n'
@@ -145,7 +145,79 @@ server_details() {
   printf '\nNginx:\n'
   if command -v nginx >/dev/null 2>&1; then nginx -v 2>&1; nginx -t 2>&1 || true; else info "Nginx не установлен."; fi
 }
-manage_3xui() {
+
+domain_ssl_wizard() {
+  local domain email public_ip resolved config_file backup_dir stamp
+  command -v apt-get >/dev/null 2>&1 || { err "Поддерживаются только Debian/Ubuntu."; return 1; }
+  command -v curl >/dev/null 2>&1 || { err "Не найден curl."; return 1; }
+  read -r -p "Домен (например, panel.example.com): " domain || return 1
+  domain=${domain,,}
+  [[ "$domain" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || { err "Некорректный домен."; return 1; }
+  read -r -p "Email для Let's Encrypt: " email || return 1
+  [[ "$email" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || { err "Некорректный email."; return 1; }
+
+  public_ip=$(curl -4fsS --connect-timeout 8 --max-time 15 https://api.ipify.org) || { err "Не удалось определить публичный IPv4."; return 1; }
+  resolved=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u | paste -sd ' ' -)
+  [[ -n "$resolved" ]] || { err "Для домена не найдена A-запись."; return 1; }
+  tr ' ' '\n' <<< "$resolved" | grep -Fxq "$public_ip" || {
+    err "A-записи ($resolved) не содержат IP VPS ($public_ip)."; return 1;
+  }
+
+  config_file="/etc/nginx/sites-available/xui-auto-${domain}.conf"
+  [[ ! -e "$config_file" && ! -L "/etc/nginx/sites-enabled/xui-auto-${domain}.conf" ]] || {
+    err "Конфигурация для домена уже существует."; return 1;
+  }
+  if grep -R -E "server_name[[:space:]]+[^;]*${domain}([[:space:];]|$)" /etc/nginx/sites-enabled /etc/nginx/conf.d 2>/dev/null | grep -q .; then
+    err "Nginx уже содержит server_name для этого домена."; return 1
+  fi
+
+  printf '\nПлан: установить Nginx/Certbot, сохранить текущий конфиг, добавить HTTP-сайт и выпустить SSL.\n'
+  printf 'Домен: %s\nIP VPS: %s\nA-записи: %s\n' "$domain" "$public_ip" "$resolved"
+  warn "TCP-порты 80 и 443 должны быть доступны из интернета. Firewall скрипт не меняет."
+  confirm "Продолжить?" || { info "Отменено."; return 0; }
+
+  stamp=$(date -u +%Y%m%d-%H%M%S)
+  backup_dir="$BACKUP_DIR/nginx-before-${domain}-${stamp}"
+  mkdir -p "$backup_dir" || return 1
+  chmod 700 "$BACKUP_DIR" "$backup_dir" 2>/dev/null || true
+  if [[ -d /etc/nginx ]]; then
+    cp -a /etc/nginx "$backup_dir/" || { err "Не удалось создать резервную копию."; return 1; }
+  fi
+
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update && apt-get install -y nginx certbot python3-certbot-nginx || {
+    err "Установка пакетов не удалась."; return 1;
+  }
+  mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
+  cat > "$config_file" <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${domain};
+    location / {
+        default_type text/plain;
+        return 200 "Domain connected; HTTPS setup completed separately.\\n";
+    }
+}
+EOF
+  ln -s "$config_file" "/etc/nginx/sites-enabled/xui-auto-${domain}.conf" || {
+    rm -f "$config_file"; err "Не удалось включить конфигурацию."; return 1;
+  }
+  if ! nginx -t; then
+    rm -f "/etc/nginx/sites-enabled/xui-auto-${domain}.conf" "$config_file"
+    err "Проверка Nginx не пройдена; новый сайт удалён."; return 1
+  fi
+  systemctl enable --now nginx || { err "Не удалось запустить Nginx."; return 1; }
+  if ! certbot --nginx -d "$domain" --non-interactive --agree-tos -m "$email" --redirect; then
+    warn "Сертификат не выпущен. Резервная копия: $backup_dir"
+    return 1
+  fi
+  nginx -t && systemctl reload nginx || { err "Итоговая проверка Nginx не пройдена."; return 1; }
+  ok "SSL установлен: https://$domain"
+  info "Проксирование панели 3X-UI будет отдельным шагом после проверки порта и WebBasePath."
+  info "Резервная копия: $backup_dir"
+}
+\nmanage_3xui() {
   local choice
   while true; do
     header
@@ -181,7 +253,7 @@ main() {
     read -r -p "Выбери пункт: " choice || exit 0
     case "$choice" in
       1) manage_3xui ;;
-      2) header; warn "Модуль смены доменов и Nginx/SSL будет добавлен после реализации безопасной миграции."; pause ;;
+      2) header; domain_ssl_wizard; pause ;;
       3) backup_menu ;;
       4) header; warn "Модуль Telegram Web Proxy пока в разработке."; pause ;;
       5) header; warn "Модуль каскада пока в разработке."; pause ;;
