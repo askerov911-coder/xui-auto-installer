@@ -3,7 +3,7 @@
 # Copyright (c) 2026 askerov911-coder
 set -u
 
-readonly VERSION="0.3.0"
+readonly VERSION="0.4.0"
 readonly UPSTREAM_URL="https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh"
 readonly UPSTREAM_PROJECT="https://github.com/MHSanaei/3x-ui"
 readonly BACKUP_DIR="/var/backups/xui-auto-installer"
@@ -49,6 +49,7 @@ main_menu() {
   printf '  [4] Telegram Web Proxy             [скоро]\n'
   printf '  [5] Каскад между VPS               [скоро]\n'
   printf '  [6] Данные и диагностика сервера\n'
+  printf '  [7] Подключить панель 3X-UI к домену\n'
   printf '\n  [0] Выход\n'
   printf '%s\n' '------------------------------------------------------------'
 }
@@ -217,6 +218,112 @@ EOF
   info "Проксирование панели 3X-UI будет отдельным шагом после проверки порта и WebBasePath."
   info "Резервная копия: $backup_dir"
 }
+\n
+proxy_panel_wizard() {
+  local domain port basepath cert_key cert_file config_file backup_dir stamp tmpconf
+  command -v nginx >/dev/null 2>&1 || { err "Nginx не установлен. Сначала выполни пункт 2."; return 1; }
+  command -v systemctl >/dev/null 2>&1 || { err "systemd недоступен."; return 1; }
+  read -r -p "Домен с установленным SSL (например, panel.example.com): " domain || return 1
+  domain=${domain,,}
+  [[ "$domain" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || { err "Некорректный домен."; return 1; }
+  read -r -p "Локальный порт панели 3X-UI (например, 2053): " port || return 1
+  [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( port >= 1 && port <= 65535 )) || { err "Некорректный порт."; return 1; }
+  read -r -p "WebBasePath панели (например, /secret-path/): " basepath || return 1
+  [[ "$basepath" == /* ]] || basepath="/$basepath"
+  [[ "$basepath" == */ ]] || basepath="$basepath/"
+  [[ "$basepath" != *".."* && "$basepath" != *" "* && "$basepath" != *"*"* && "$basepath" != *";"* && "$basepath" != *"{"* && "$basepath" != *"}"* ]] || {
+    err "Недопустимые символы в WebBasePath."; return 1;
+  }
+  cert_file="/etc/letsencrypt/live/$domain/fullchain.pem"
+  cert_key="/etc/letsencrypt/live/$domain/privkey.pem"
+  [[ -s "$cert_file" && -s "$cert_key" ]] || { err "Сертификат для $domain не найден. Сначала выпусти SSL через пункт 2."; return 1; }
+  [[ -d /etc/nginx/sites-available && -d /etc/nginx/sites-enabled ]] || {
+    err "Не найдены каталоги sites-available/sites-enabled. Автоматически менять структуру Nginx небезопасно."; return 1;
+  }
+  config_file="/etc/nginx/sites-available/xui-auto-$domain.conf"
+  if [[ ! -e "$config_file" || ! -L "/etc/nginx/sites-enabled/xui-auto-$domain.conf" ]]; then
+    err "Не найдена управляемая конфигурация этого установщика. Не буду перезаписывать чужие сайты."; return 1;
+  fi
+  if ! systemctl is-active --quiet x-ui; then
+    warn "Служба x-ui не активна. Проверь её перед продолжением."; return 1
+  fi
+  if ! timeout 3 bash -c ":</dev/tcp/127.0.0.1/$port" 2>/dev/null; then
+    err "На 127.0.0.1:$port нет доступного TCP-сервиса. Проверь порт панели."; return 1
+  fi
+
+  printf '\nБудет настроено:\n'
+  printf '  Домен: https://%s%s\n  Backend: http://127.0.0.1:%s\n' "$domain" "$basepath" "$port"
+  printf '  WebBasePath: %s\n' "$basepath"
+  printf '  Будет заменён только файл %s\n' "$config_file"
+  warn "Убедись, что WebBasePath введён точно так же, как в настройках 3X-UI."
+  confirm "Создать резервную копию и применить reverse proxy?" || { info "Отменено."; return 0; }
+
+  stamp=$(date -u +%Y%m%d-%H%M%S)
+  backup_dir="$BACKUP_DIR/nginx-proxy-$stamp"
+  mkdir -p "$backup_dir" || return 1
+  chmod 700 "$BACKUP_DIR" "$backup_dir" 2>/dev/null || true
+  cp -a "$config_file" "$backup_dir/" || { err "Не удалось сохранить текущую конфигурацию."; return 1; }
+
+  tmpconf=$(mktemp /etc/nginx/.xui-proxy.XXXXXX) || return 1
+  cat > "$tmpconf" <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $domain;
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name $domain;
+
+    ssl_certificate $cert_file;
+    ssl_certificate_key $cert_key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    location = / {
+        return 302 $basepath;
+    }
+
+    location $basepath {
+        proxy_pass http://127.0.0.1:$port;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 86400;
+        proxy_send_timeout 86400;
+        proxy_buffering off;
+    }
+}
+EOF
+  if ! nginx -t -c /etc/nginx/nginx.conf >/dev/null 2>&1; then
+    rm -f "$tmpconf"; err "Текущая конфигурация Nginx уже содержит ошибку. Ничего не менял."; return 1;
+  fi
+  if ! grep -qE '^[[:space:]]*include[[:space:]]+/etc/nginx/sites-enabled/\*' /etc/nginx/nginx.conf; then
+    rm -f "$tmpconf"; err "nginx.conf не подключает sites-enabled. Автоматически менять главный конфиг не буду."; return 1;
+  fi
+  if ! mv "$tmpconf" "$config_file"; then rm -f "$tmpconf"; err "Не удалось записать конфигурацию."; return 1; fi
+  if ! nginx -t; then
+    cp -a "$backup_dir/$(basename "$config_file")" "$config_file"
+    nginx -t >/dev/null 2>&1 || true
+    err "Новая конфигурация не прошла проверку. Предыдущий файл восстановлен."
+    return 1
+  fi
+  if ! systemctl reload nginx; then
+    cp -a "$backup_dir/$(basename "$config_file")" "$config_file"
+    nginx -t >/dev/null 2>&1 && systemctl reload nginx || true
+    err "Перезагрузка Nginx не удалась. Предыдущий файл восстановлен."
+    return 1
+  fi
+  ok "Reverse proxy настроен: https://$domain$basepath"
+  info "Резервная копия конфигурации: $backup_dir"
+}
 \nmanage_3xui() {
   local choice
   while true; do
@@ -257,7 +364,7 @@ main() {
       3) backup_menu ;;
       4) header; warn "Модуль Telegram Web Proxy пока в разработке."; pause ;;
       5) header; warn "Модуль каскада пока в разработке."; pause ;;
-      6) header; server_details; pause ;;
+      6) header; server_details; pause ;;\n      7) header; proxy_panel_wizard; pause ;;
       0) info "Выход."; exit 0 ;;
       *) warn "Неверный пункт."; sleep 1 ;;
     esac
