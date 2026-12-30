@@ -1,35 +1,43 @@
-# xui-auto-installer
+# XUI Auto Installer
 
-An interactive helper for installing and managing the official [3X-UI](https://github.com/MHSanaei/3x-ui) project on a fresh VPS.
+Независимый интерактивный менеджер для VPS с 3X-UI. Цель проекта — удобное меню и модульная автоматизация развёртывания 3X-UI, Nginx/SSL, резервного копирования и дополнительных сетевых компонентов.
 
-> Early development. Review the scripts before running them. Test on a disposable VPS or snapshot first; do not experiment on a production server.
+> **Статус: ранняя разработка (v0.2.0).** Сейчас реализованы меню, запуск официального установщика 3X-UI после подтверждения, управление службой, просмотр журнала, базовая диагностика и создание защищённого архива конфигурации. Пункты смены доменов, Telegram Web Proxy и каскада пока не реализованы.
 
-## Requirements
+## Установка
 
-- Debian 12/13 or Ubuntu 22.04/24.04
-- Root access
-- Internet connection
-
-## Install
+Требуется root и Bash. Основные целевые системы: Debian 12/13 и Ubuntu 22.04/24.04.
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/askerov911-coder/xui-auto-installer/main/install.sh)
 ```
 
-The installer downloads and runs the upstream 3X-UI installer only after showing its source and asking for confirmation. This project does not modify the upstream installer.
+Можно также клонировать репозиторий и запустить `bash install.sh`.
 
-## Menu
+## Что умеет текущая версия
 
-- Install or update official 3X-UI
-- Show service status
-- Restart 3X-UI
-- View recent logs
-- Open the official 3X-UI management menu
+- Интерактивное главное меню на русском языке.
+- Запуск официального установщика/обновления [MHSanaei/3x-ui](https://github.com/MHSanaei/3x-ui) только после подтверждения.
+- Статус, перезапуск и журнал службы `x-ui`.
+- Просмотр системной информации, диска, памяти, открытых портов и состояния Nginx.
+- Создание архива каталогов 3X-UI, Nginx и Let's Encrypt в `/var/backups/xui-auto-installer`.
+- Архивы создаются с правами доступа только для root (каталог 0700, файл 0600).
 
-## Security
+## План разработки
 
-The upstream installer is maintained by MHSanaei. Review its source and this repository before execution. Never run an installer you do not trust with root privileges.
+1. Установочное ядро: проверка ОС, ресурсов, портов, DNS и доменов.
+2. Nginx + Let's Encrypt: выпуск/продление сертификатов и проверка конфигурации.
+3. Управление доменами с резервным копированием и откатом.
+4. Дополнительные компоненты: AdGuard Home, Fail2ban и Telegram Web Proxy.
+5. Каскад между собственными VPS, диагностика и восстановление.
 
-## License
+## Безопасность
 
-MIT. The upstream 3X-UI project retains its own license and terms.
+- Проверяй содержимое скриптов перед запуском от root.
+- Тестируй на чистом VPS или снимке системы, не на рабочем сервере.
+- Резервная копия может содержать базу клиентов, пароли и закрытые ключи. Храни её конфиденциально.
+- Проект не является форком и не включает код upstream установщика; он скачивается напрямую из официального репозитория после явного подтверждения.
+
+## Лицензия
+
+MIT. Компоненты upstream 3X-UI сохраняют собственную лицензию.
