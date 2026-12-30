@@ -1,11 +1,42 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+readonly BASE_URL="https://raw.githubusercontent.com/askerov911-coder/xui-auto-installer/main"
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+SCRIPT_DIR=""
+
+# If run from a cloned/downloaded repository, use the local modules.
+if [[ -f "${SCRIPT_PATH}" ]]; then
+  candidate_dir="$(cd -- "$(dirname -- "${SCRIPT_PATH}")" && pwd -P)"
+  if [[ -f "${candidate_dir}/lib/common.sh" && -f "${candidate_dir}/modules/3x-ui.sh" ]]; then
+    SCRIPT_DIR="${candidate_dir}"
+  fi
+fi
+
+# Process substitution (bash <(curl ...)) has no adjacent project files.
+if [[ -z "${SCRIPT_DIR}" ]]; then
+  require_cmd() {
+    command -v "$1" >/dev/null 2>&1 || {
+      printf '[ERROR] Required command not found: %s\n' "$1" >&2
+      exit 1
+    }
+  }
+  require_cmd curl
+  SCRIPT_DIR="$(mktemp -d)"
+  cleanup() { rm -rf -- "${SCRIPT_DIR}"; }
+  trap cleanup EXIT
+
+  mkdir -p "${SCRIPT_DIR}/lib" "${SCRIPT_DIR}/modules"
+  curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
+    "${BASE_URL}/lib/common.sh" -o "${SCRIPT_DIR}/lib/common.sh"
+  curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
+    "${BASE_URL}/modules/3x-ui.sh" -o "${SCRIPT_DIR}/modules/3x-ui.sh"
+fi
+
 # shellcheck source=lib/common.sh
-source "${ROOT_DIR}/lib/common.sh"
+source "${SCRIPT_DIR}/lib/common.sh"
 # shellcheck source=modules/3x-ui.sh
-source "${ROOT_DIR}/modules/3x-ui.sh"
+source "${SCRIPT_DIR}/modules/3x-ui.sh"
 
 show_menu() {
   printf '\n'
