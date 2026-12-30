@@ -13,7 +13,7 @@ C_YELLOW='\033[33m'; C_BLUE='\033[36m'
 
 color() { [[ -t 1 && -z ${NO_COLOR:-} ]]; }
 info() { if color; then printf "${C_BLUE}[INFO]${C_RESET} %s\n" "$*"; else printf '[INFO] %s\n' "$*"; fi; }
-ok() { if color; then printf "${C_GREEN}[ OK ]${C_RESET} %s\n' "$*"; else printf '[ OK ] %s\n' "$*"; fi; }
+ok() { if color; then printf "${C_GREEN}[ OK ]${C_RESET} %s\n" "$*"; else printf '[ OK ] %s\n' "$*"; fi; }
 warn() { if color; then printf "${C_YELLOW}[WARN]${C_RESET} %s\n" "$*" >&2; else printf '[WARN] %s\n' "$*" >&2; fi; }
 err() { if color; then printf "${C_RED}[ERROR]${C_RESET} %s\n" "$*" >&2; else printf '[ERROR] %s\n' "$*" >&2; fi; }
 
