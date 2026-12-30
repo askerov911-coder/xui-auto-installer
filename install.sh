@@ -3,7 +3,7 @@
 # Copyright (c) 2026 askerov911-coder
 set -u
 
-readonly VERSION="0.5.0"
+readonly VERSION="0.6.0"
 readonly UPSTREAM_URL="https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh"
 readonly UPSTREAM_PROJECT="https://github.com/MHSanaei/3x-ui"
 readonly BACKUP_DIR="/var/backups/xui-auto-installer"
@@ -56,6 +56,107 @@ PY
   [[ "$DETECTED_WEB_BASEPATH" == */ ]] || DETECTED_WEB_BASEPATH="$DETECTED_WEB_BASEPATH/"
   [[ "$DETECTED_WEB_BASEPATH" =~ ^/[A-Za-z0-9/_-]+/$ ]] || return 1
   return 0
+}
+
+PANEL_DB_BACKUP=""
+
+backup_3xui_database() {
+  local db="/etc/x-ui/x-ui.db" stamp
+  [[ -f "$db" && ! -L "$db" ]] || { err "База 3X-UI отсутствует или является ссылкой."; return 1; }
+  command -v python3 >/dev/null 2>&1 || { err "Для безопасной работы с SQLite нужен Python 3."; return 1; }
+  mkdir -p "$BACKUP_DIR" || return 1
+  chmod 700 "$BACKUP_DIR" || return 1
+  stamp=$(date -u +%Y%m%d-%H%M%S)
+  PANEL_DB_BACKUP="$BACKUP_DIR/x-ui-db-before-proxy-$stamp.db"
+  if ! python3 - "$db" "$PANEL_DB_BACKUP" <<'PY'
+import os, sqlite3, sys
+source, target = sys.argv[1:3]
+src = sqlite3.connect("file:" + source + "?mode=ro", uri=True, timeout=5)
+dst = sqlite3.connect(target)
+try:
+    src.backup(dst)
+    result = dst.execute("PRAGMA integrity_check").fetchone()
+    if not result or result[0] != "ok":
+        raise RuntimeError("backup integrity check failed")
+finally:
+    dst.close()
+    src.close()
+os.chmod(target, 0o600)
+PY
+  then
+    rm -f -- "$PANEL_DB_BACKUP"
+    PANEL_DB_BACKUP=""
+    err "Не удалось создать проверенную резервную копию базы 3X-UI."
+    return 1
+  fi
+  ok "Резервная копия базы: $PANEL_DB_BACKUP"
+}
+
+apply_3xui_panel_settings() {
+  local port=$1 basepath=$2
+  python3 - "/etc/x-ui/x-ui.db" "$port" "$basepath" <<'PY'
+import re, sqlite3, sys
+db, port, path = sys.argv[1:4]
+if not port.isdigit() or not (1 <= int(port) <= 65535):
+    sys.exit("invalid panel port")
+if not re.fullmatch(r"/[A-Za-z0-9_-]{20,80}/", path):
+    sys.exit("invalid generated panel path")
+con = sqlite3.connect(db, timeout=10)
+try:
+    con.execute("BEGIN IMMEDIATE")
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "settings" not in tables:
+        raise RuntimeError("settings table missing")
+    cols = {r[1] for r in con.execute("PRAGMA table_info(settings)")}
+    if not {"key", "value"}.issubset(cols):
+        raise RuntimeError("unsupported settings schema")
+    current = con.execute("SELECT value FROM settings WHERE key=?", ("webPort",)).fetchall()
+    if len(current) != 1 or str(current[0][0]).strip() != port:
+        raise RuntimeError("webPort changed or is ambiguous")
+    values = {
+        "webListen": "127.0.0.1",
+        "webBasePath": path,
+        "webDomain": "",
+        "webCertFile": "",
+        "webKeyFile": "",
+    }
+    for key, value in values.items():
+        count = con.execute("SELECT count(*) FROM settings WHERE key=?", (key,)).fetchone()[0]
+        if count > 1:
+            raise RuntimeError("duplicate setting: " + key)
+        if count == 1:
+            con.execute("UPDATE settings SET value=? WHERE key=?", (value, key))
+        else:
+            con.execute("INSERT INTO settings(key,value) VALUES(?,?)", (key, value))
+    for key, value in values.items():
+        if con.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchall() != [(value,)]:
+            raise RuntimeError("setting verification failed: " + key)
+    con.commit()
+except Exception:
+    con.rollback()
+    raise
+finally:
+    con.close()
+PY
+}
+
+restore_3xui_database() {
+  local db="/etc/x-ui/x-ui.db"
+  [[ -n "$PANEL_DB_BACKUP" && -s "$PANEL_DB_BACKUP" ]] || {
+    err "Резервная копия базы не найдена; автоматический откат невозможен."
+    return 1
+  }
+  systemctl stop x-ui >/dev/null 2>&1 || true
+  if ! cp -a -- "$PANEL_DB_BACKUP" "$db"; then
+    err "Не удалось восстановить базу 3X-UI из $PANEL_DB_BACKUP."
+    return 1
+  fi
+  rm -f -- "$db-wal" "$db-shm"
+  systemctl start x-ui || {
+    err "База восстановлена, но службу x-ui запустить не удалось."
+    return 1
+  }
+  ok "Исходная база 3X-UI восстановлена."
 }
 
 post_install_setup() {
@@ -297,27 +398,25 @@ EOF
 
 proxy_panel_wizard() {
   local domain port basepath cert_key cert_file config_file backup_dir stamp tmpconf
+  local db_changed=0
   command -v nginx >/dev/null 2>&1 || { err "Nginx не установлен. Сначала выполни пункт 2."; return 1; }
   command -v systemctl >/dev/null 2>&1 || { err "systemd недоступен."; return 1; }
+  command -v openssl >/dev/null 2>&1 || { err "Не найден openssl."; return 1; }
   read -r -p "Домен с установленным SSL (например, panel.example.com): " domain || return 1
   domain=${domain,,}
   [[ "$domain" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || { err "Некорректный домен."; return 1; }
   if detect_3xui_settings; then
-    printf "Автоопределены настройки 3X-UI: порт %s, WebBasePath %s\\n" "$DETECTED_WEB_PORT" "$DETECTED_WEB_BASEPATH"
+    port=$DETECTED_WEB_PORT
+    printf "Найден текущий порт панели: %s
+" "$port"
   else
-    warn "Не удалось определить настройки из базы; введи их вручную."
+    err "Не удалось прочитать webPort из базы 3X-UI. Базу не буду менять вслепую."
+    return 1
   fi
-  read -r -p "Локальный порт панели [${DETECTED_WEB_PORT:-2053}]: " port || return 1
-  port=${port:-${DETECTED_WEB_PORT:-2053}}
-  [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( port >= 1 && port <= 65535 )) || { err "Некорректный порт."; return 1; }
-  read -r -p "WebBasePath [${DETECTED_WEB_BASEPATH:-/secret-path/}]: " basepath || return 1
-  basepath=${basepath:-${DETECTED_WEB_BASEPATH:-}}
-  [[ -n "$basepath" ]] || { err "WebBasePath не указан."; return 1; }
-  [[ "$basepath" == /* ]] || basepath="/$basepath"
-  [[ "$basepath" == */ ]] || basepath="$basepath/"
-  [[ "$basepath" =~ ^/[A-Za-z0-9/_-]+/$ && "$basepath" != *"//"* && "$basepath" != *".."* ]] || {
-    err "Недопустимые символы в WebBasePath."; return 1;
-  }
+  basepath="/$(openssl rand -hex 16)" || { err "Не удалось создать секретный WebBasePath."; return 1; }
+  basepath="$basepath/"
+  [[ "$basepath" =~ ^/[A-Za-z0-9_-]{20,80}/$ ]] || { err "Сгенерирован некорректный WebBasePath."; return 1; }
+
   cert_file="/etc/letsencrypt/live/$domain/fullchain.pem"
   cert_key="/etc/letsencrypt/live/$domain/privkey.pem"
   [[ -s "$cert_file" && -s "$cert_key" ]] || { err "Сертификат для $domain не найден. Сначала выпусти SSL через пункт 2."; return 1; }
@@ -335,20 +434,54 @@ proxy_panel_wizard() {
     err "На 127.0.0.1:$port нет доступного TCP-сервиса. Проверь порт панели."; return 1
   fi
 
-  printf '\nБудет настроено:\n'
-  printf '  Домен: https://%s%s\n  Backend: http://127.0.0.1:%s\n' "$domain" "$basepath" "$port"
-  printf '  WebBasePath: %s\n' "$basepath"
-  printf '  Будет заменён только файл %s\n' "$config_file"
-  warn "Убедись, что WebBasePath введён точно так же, как в настройках 3X-UI."
-  confirm "Создать резервную копию и применить reverse proxy?" || { info "Отменено."; return 0; }
+  printf '
+Будет настроено по схеме 3X-UI AUTO NGINX:
+'
+  printf '  Домен: https://%s%s
+  Backend: http://127.0.0.1:%s
+' "$domain" "$basepath" "$port"
+  printf '  WebBasePath будет заменён на случайный: %s
+' "$basepath"
+  printf '  webListen будет изменён на 127.0.0.1
+'
+  printf '  webDomain/webCertFile/webKeyFile будут очищены: TLS завершает Nginx
+'
+  warn "Перезапуск x-ui вызовет кратковременный обрыв активных подключений. Настройки inbound, клиентов и Reality скрипт не меняет."
+  confirm "Создать резервную копию, изменить настройки 3X-UI и применить reverse proxy?" || { info "Отменено."; return 0; }
 
   stamp=$(date -u +%Y%m%d-%H%M%S)
   backup_dir="$BACKUP_DIR/nginx-proxy-$stamp"
   mkdir -p "$backup_dir" || return 1
   chmod 700 "$BACKUP_DIR" "$backup_dir" 2>/dev/null || true
-  cp -a "$config_file" "$backup_dir/" || { err "Не удалось сохранить текущую конфигурацию."; return 1; }
+  cp -a "$config_file" "$backup_dir/" || { err "Не удалось сохранить текущую конфигурацию Nginx."; return 1; }
+  backup_3xui_database || return 1
 
-  tmpconf=$(mktemp /etc/nginx/.xui-proxy.XXXXXX) || return 1
+  if ! systemctl stop x-ui; then
+    err "Не удалось остановить x-ui; база не изменена."
+    return 1
+  fi
+  if ! apply_3xui_panel_settings "$port" "$basepath"; then
+    err "Не удалось обновить настройки 3X-UI. Восстанавливаю исходную базу."
+    restore_3xui_database || true
+    return 1
+  fi
+  db_changed=1
+  if ! systemctl start x-ui; then
+    err "Не удалось запустить 3X-UI с новыми настройками. Выполняю откат."
+    restore_3xui_database || true
+    return 1
+  fi
+  sleep 2
+  if ! systemctl is-active --quiet x-ui || ! timeout 5 bash -c ":</dev/tcp/127.0.0.1/$port" 2>/dev/null; then
+    err "Панель не поднялась на loopback после изменения настроек. Выполняю откат."
+    restore_3xui_database || true
+    return 1
+  fi
+
+  tmpconf=$(mktemp /etc/nginx/.xui-proxy.XXXXXX) || {
+    restore_3xui_database || true
+    return 1
+  }
   cat > "$tmpconf" <<EOF
 server {
     listen 80;
@@ -385,27 +518,37 @@ server {
     }
 }
 EOF
-  if ! nginx -t -c /etc/nginx/nginx.conf >/dev/null 2>&1; then
-    rm -f "$tmpconf"; err "Текущая конфигурация Nginx уже содержит ошибку. Ничего не менял."; return 1;
-  fi
   if ! grep -qE '^[[:space:]]*include[[:space:]]+/etc/nginx/sites-enabled/\*' /etc/nginx/nginx.conf; then
-    rm -f "$tmpconf"; err "nginx.conf не подключает sites-enabled. Автоматически менять главный конфиг не буду."; return 1;
+    rm -f "$tmpconf"
+    err "nginx.conf не подключает sites-enabled. Выполняю откат настроек панели."
+    restore_3xui_database || true
+    return 1
   fi
-  if ! mv "$tmpconf" "$config_file"; then rm -f "$tmpconf"; err "Не удалось записать конфигурацию."; return 1; fi
+  if ! mv "$tmpconf" "$config_file"; then
+    rm -f "$tmpconf"
+    err "Не удалось записать конфигурацию Nginx. Выполняю откат настроек панели."
+    restore_3xui_database || true
+    return 1
+  fi
   if ! nginx -t; then
     cp -a "$backup_dir/$(basename "$config_file")" "$config_file"
     nginx -t >/dev/null 2>&1 || true
-    err "Новая конфигурация не прошла проверку. Предыдущий файл восстановлен."
+    err "Новая конфигурация Nginx не прошла проверку. Выполняю откат настроек панели."
+    (( db_changed )) && restore_3xui_database || true
     return 1
   fi
   if ! systemctl reload nginx; then
     cp -a "$backup_dir/$(basename "$config_file")" "$config_file"
     nginx -t >/dev/null 2>&1 && systemctl reload nginx || true
-    err "Перезагрузка Nginx не удалась. Предыдущий файл восстановлен."
+    err "Перезагрузка Nginx не удалась. Выполняю откат настроек панели."
+    (( db_changed )) && restore_3xui_database || true
     return 1
   fi
-  ok "Reverse proxy настроен: https://$domain$basepath"
-  info "Резервная копия конфигурации: $backup_dir"
+  ok "Панель подключена: https://$domain$basepath"
+  ok "3X-UI слушает только 127.0.0.1:$port."
+  info "Новый WebBasePath сохранён в базе 3X-UI."
+  info "Резервная копия базы: $PANEL_DB_BACKUP"
+  info "Резервная копия Nginx: $backup_dir"
 }
 
 manage_3xui() {
